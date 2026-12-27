@@ -33,6 +33,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -322,16 +323,14 @@ private fun LiveCallScreen(
     var statusText by remember { mutableStateOf("Disconnected") }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    val audioEngine = remember {
-        AudioEngine(context = context, playbackSampleRate = 24000)
-    }
-
+    var activeEngine by remember { mutableStateOf<AudioEngine?>(null) }
     var liveClient by remember { mutableStateOf<GeminiLiveClient?>(null) }
 
     fun stopSession() {
         liveClient?.disconnect()
         liveClient = null
-        audioEngine.stop()
+        activeEngine?.release()
+        activeEngine = null
         isConnected = false
         isMuted = false
         statusText = "Disconnected"
@@ -348,31 +347,35 @@ private fun LiveCallScreen(
             return
         }
 
+        stopSession()
+
+        var engineRef: AudioEngine? = null
         val client = GeminiLiveClient(
             apiKey = settings.geminiApiKey,
             onStatusChange = { status -> statusText = status },
-            onAudioChunk = { pcm -> audioEngine.playPcmChunk(pcm) },
+            onAudioChunk = { pcm -> engineRef?.playPcmChunk(pcm) },
             onError = { msg -> errorText = msg }
         )
 
-        val engineWithCallback = AudioEngine(
+        val engine = AudioEngine(
             context = context,
             playbackSampleRate = 24000,
             onPcmFrameCaptured = { frame ->
-                if (!audioEngine.isMuted) {
+                if (engineRef?.isMuted != true) {
                     client.sendPcmChunk(frame)
                 }
             }
         )
+        engineRef = engine
 
-        val started = engineWithCallback.start()
+        val started = engine.start()
         if (started.isFailure) {
+            engine.release()
             errorText = started.exceptionOrNull()?.message ?: "Unable to start audio"
             return
         }
 
-        // Swap cleanly by stopping any previous engine
-        audioEngine.stop()
+        activeEngine = engine
         liveClient = client
         isConnected = true
         client.connect(
@@ -399,9 +402,7 @@ private fun LiveCallScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            liveClient?.disconnect()
-            liveClient = null
-            audioEngine.release()
+            stopSession()
         }
     }
 
@@ -468,8 +469,9 @@ private fun LiveCallScreen(
 
                     OutlinedButton(
                         onClick = {
-                            isMuted = !isMuted
-                            audioEngine.isMuted = isMuted
+                            val nextMuted = !isMuted
+                            isMuted = nextMuted
+                            activeEngine?.isMuted = nextMuted
                         },
                         enabled = isConnected
                     ) {
