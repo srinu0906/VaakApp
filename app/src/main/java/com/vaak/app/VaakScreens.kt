@@ -319,19 +319,89 @@ private fun LiveCallScreen(
     }
     var isConnected by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf("Disconnected") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    val audioEngine = remember {
+        AudioEngine(context = context, playbackSampleRate = 24000)
+    }
+
+    var liveClient by remember { mutableStateOf<GeminiLiveClient?>(null) }
+
+    fun stopSession() {
+        liveClient?.disconnect()
+        liveClient = null
+        audioEngine.stop()
+        isConnected = false
+        isMuted = false
+        statusText = "Disconnected"
+    }
+
+    fun startSession() {
+        errorText = null
+        if (settings.geminiApiKey.isBlank()) {
+            errorText = "Missing Gemini API key. Open Settings first."
+            return
+        }
+        if (!hasMicPermission) {
+            errorText = "Microphone permission is required."
+            return
+        }
+
+        val client = GeminiLiveClient(
+            apiKey = settings.geminiApiKey,
+            onStatusChange = { status -> statusText = status },
+            onAudioChunk = { pcm -> audioEngine.playPcmChunk(pcm) },
+            onError = { msg -> errorText = msg }
+        )
+
+        val engineWithCallback = AudioEngine(
+            context = context,
+            playbackSampleRate = 24000,
+            onPcmFrameCaptured = { frame ->
+                if (!audioEngine.isMuted) {
+                    client.sendPcmChunk(frame)
+                }
+            }
+        )
+
+        val started = engineWithCallback.start()
+        if (started.isFailure) {
+            errorText = started.exceptionOrNull()?.message ?: "Unable to start audio"
+            return
+        }
+
+        // Swap cleanly by stopping any previous engine
+        audioEngine.stop()
+        liveClient = client
+        isConnected = true
+        client.connect(
+            mode = mode,
+            targetLanguage = settings.targetLanguage,
+            userName = settings.userName
+        )
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasMicPermission = granted
         if (!granted) {
-            isConnected = false
+            stopSession()
         }
     }
 
     LaunchedEffect(Unit) {
         if (!hasMicPermission) {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            liveClient?.disconnect()
+            liveClient = null
+            audioEngine.release()
         }
     }
 
@@ -352,17 +422,24 @@ private fun LiveCallScreen(
                     Text(
                         text = when {
                             !hasMicPermission -> "Microphone permission required"
-                            isConnected && isMuted -> "Connected (Muted)"
-                            isConnected -> "Connected — Ready for 16 kHz PCM stream"
-                            else -> "Disconnected"
+                            isConnected && isMuted -> "$statusText (Muted)"
+                            else -> statusText
                         },
                         style = MaterialTheme.typography.titleMedium
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Mode: ${mode.label}. Audio engine hooks in during Step 7.4–7.5.",
+                        text = "Mode: ${mode.label} • Input 16 kHz PCM → Output 24 kHz PCM",
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    errorText?.let { err ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
 
@@ -376,7 +453,9 @@ private fun LiveCallScreen(
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(
-                        onClick = { isConnected = !isConnected },
+                        onClick = {
+                            if (isConnected) stopSession() else startSession()
+                        },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
@@ -388,7 +467,10 @@ private fun LiveCallScreen(
                     }
 
                     OutlinedButton(
-                        onClick = { isMuted = !isMuted },
+                        onClick = {
+                            isMuted = !isMuted
+                            audioEngine.isMuted = isMuted
+                        },
                         enabled = isConnected
                     ) {
                         Icon(
@@ -403,7 +485,7 @@ private fun LiveCallScreen(
 
             Button(
                 onClick = {
-                    isConnected = false
+                    stopSession()
                     onEndCall()
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
